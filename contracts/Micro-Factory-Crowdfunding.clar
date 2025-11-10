@@ -12,6 +12,12 @@
 (define-constant err-cannot-withdraw (err u108))
 (define-constant err-no-profits (err u109))
 (define-constant err-invalid-params (err u110))
+(define-constant err-milestone-not-found (err u111))
+(define-constant err-already-voted (err u112))
+(define-constant err-milestone-not-active (err u113))
+(define-constant err-insufficient-votes (err u114))
+(define-constant err-already-claimed (err u115))
+(define-constant err-invalid-milestone (err u116))
 
 (define-data-var factory-nonce uint u0)
 
@@ -45,6 +51,29 @@
   { investor-count: uint }
 )
 
+(define-map milestones
+  { factory-id: uint, milestone-id: uint }
+  {
+    description: (string-ascii 100),
+    funding-percentage: uint,
+    yes-votes: uint,
+    no-votes: uint,
+    is-active: bool,
+    is-approved: bool,
+    funds-claimed: bool
+  }
+)
+
+(define-map milestone-votes
+  { factory-id: uint, milestone-id: uint, voter: principal }
+  { voted: bool, vote-yes: bool }
+)
+
+(define-map factory-milestones
+  { factory-id: uint }
+  { milestone-count: uint, total-percentage: uint }
+)
+
 (define-read-only (get-factory (factory-id uint))
   (map-get? factories { factory-id: factory-id })
 )
@@ -56,6 +85,20 @@
 (define-read-only (get-investor-count (factory-id uint))
   (default-to { investor-count: u0 }
     (map-get? factory-investors { factory-id: factory-id }))
+)
+
+(define-read-only (get-milestone (factory-id uint) (milestone-id uint))
+  (map-get? milestones { factory-id: factory-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-factory-milestones (factory-id uint))
+  (default-to { milestone-count: u0, total-percentage: u0 }
+    (map-get? factory-milestones { factory-id: factory-id }))
+)
+
+(define-read-only (has-voted (factory-id uint) (milestone-id uint) (voter principal))
+  (default-to { voted: false, vote-yes: false }
+    (map-get? milestone-votes { factory-id: factory-id, milestone-id: milestone-id, voter: voter }))
 )
 
 (define-read-only (calculate-investor-share (factory-id uint) (investor principal))
@@ -258,5 +301,134 @@
     )
     
     (ok true)
+  )
+)
+
+(define-public (create-milestone (factory-id uint) (description (string-ascii 100)) (funding-percentage uint))
+  (let
+    (
+      (factory (unwrap! (get-factory factory-id) err-not-found))
+      (milestone-data (get-factory-milestones factory-id))
+      (milestone-id (get milestone-count milestone-data))
+      (current-total (get total-percentage milestone-data))
+      (new-total (+ current-total funding-percentage))
+    )
+    (asserts! (is-eq tx-sender (get owner factory)) err-owner-only)
+    (asserts! (not (get factory-funded factory)) err-funding-complete)
+    (asserts! (> funding-percentage u0) err-invalid-params)
+    (asserts! (<= new-total u100) err-invalid-params)
+    
+    (map-set milestones
+      { factory-id: factory-id, milestone-id: milestone-id }
+      {
+        description: description,
+        funding-percentage: funding-percentage,
+        yes-votes: u0,
+        no-votes: u0,
+        is-active: false,
+        is-approved: false,
+        funds-claimed: false
+      }
+    )
+    
+    (map-set factory-milestones
+      { factory-id: factory-id }
+      { milestone-count: (+ milestone-id u1), total-percentage: new-total }
+    )
+    
+    (ok milestone-id)
+  )
+)
+
+(define-public (activate-milestone (factory-id uint) (milestone-id uint))
+  (let
+    (
+      (factory (unwrap! (get-factory factory-id) err-not-found))
+      (milestone (unwrap! (get-milestone factory-id milestone-id) err-milestone-not-found))
+    )
+    (asserts! (is-eq tx-sender (get owner factory)) err-owner-only)
+    (asserts! (get factory-funded factory) err-funding-incomplete)
+    (asserts! (not (get is-active milestone)) err-milestone-not-active)
+    (asserts! (not (get is-approved milestone)) err-already-claimed)
+    
+    (map-set milestones
+      { factory-id: factory-id, milestone-id: milestone-id }
+      (merge milestone { is-active: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (vote-milestone (factory-id uint) (milestone-id uint) (vote-yes bool))
+  (let
+    (
+      (factory (unwrap! (get-factory factory-id) err-not-found))
+      (milestone (unwrap! (get-milestone factory-id milestone-id) err-milestone-not-found))
+      (investment (unwrap! (get-investment factory-id tx-sender) err-no-investment))
+      (voter-status (has-voted factory-id milestone-id tx-sender))
+    )
+    (asserts! (get factory-funded factory) err-funding-incomplete)
+    (asserts! (get is-active milestone) err-milestone-not-active)
+    (asserts! (not (get voted voter-status)) err-already-voted)
+    
+    (map-set milestone-votes
+      { factory-id: factory-id, milestone-id: milestone-id, voter: tx-sender }
+      { voted: true, vote-yes: vote-yes }
+    )
+    
+    (map-set milestones
+      { factory-id: factory-id, milestone-id: milestone-id }
+      (merge milestone {
+        yes-votes: (if vote-yes (+ (get yes-votes milestone) u1) (get yes-votes milestone)),
+        no-votes: (if vote-yes (get no-votes milestone) (+ (get no-votes milestone) u1))
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (finalize-milestone (factory-id uint) (milestone-id uint))
+  (let
+    (
+      (factory (unwrap! (get-factory factory-id) err-not-found))
+      (milestone (unwrap! (get-milestone factory-id milestone-id) err-milestone-not-found))
+      (investor-count (get investor-count (get-investor-count factory-id)))
+      (total-votes (+ (get yes-votes milestone) (get no-votes milestone)))
+      (approval-threshold (/ (* investor-count u51) u100))
+      (is-approved (>= (get yes-votes milestone) approval-threshold))
+    )
+    (asserts! (is-eq tx-sender (get owner factory)) err-owner-only)
+    (asserts! (get is-active milestone) err-milestone-not-active)
+    (asserts! (>= total-votes approval-threshold) err-insufficient-votes)
+    
+    (map-set milestones
+      { factory-id: factory-id, milestone-id: milestone-id }
+      (merge milestone { is-active: false, is-approved: is-approved })
+    )
+    
+    (ok is-approved)
+  )
+)
+
+(define-public (claim-milestone-funds (factory-id uint) (milestone-id uint))
+  (let
+    (
+      (factory (unwrap! (get-factory factory-id) err-not-found))
+      (milestone (unwrap! (get-milestone factory-id milestone-id) err-milestone-not-found))
+      (funding-amount (/ (* (get total-funded factory) (get funding-percentage milestone)) u100))
+    )
+    (asserts! (is-eq tx-sender (get owner factory)) err-owner-only)
+    (asserts! (get is-approved milestone) err-insufficient-votes)
+    (asserts! (not (get funds-claimed milestone)) err-already-claimed)
+    (asserts! (> funding-amount u0) err-invalid-amount)
+    
+    (map-set milestones
+      { factory-id: factory-id, milestone-id: milestone-id }
+      (merge milestone { funds-claimed: true })
+    )
+    
+    (as-contract (stx-transfer? funding-amount tx-sender (unwrap-panic (some tx-sender))))
   )
 )
